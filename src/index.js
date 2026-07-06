@@ -1,0 +1,266 @@
+const express = require("express");
+const helmet = require("helmet");
+const cors = require("cors");
+const dotenv = require("dotenv");
+dotenv.config();
+const apiLimiter = require("./middleware/ratelimiter.js");
+const { connectMongo } = require("./config/db");
+const authRoutes = require("./routes/authRoutes");
+const adminRoutes = require("./routes/adminRoutes");
+const uploadRoutes = require("./routes/uploadRoutes");
+const Product = require("./models/Product");
+const Category = require("./models/Category");
+const Order = require("./models/Order");
+const { protect } = require("./middleware/authMiddleware");
+const Razorpay = require("razorpay");
+const crypto = require("crypto");
+
+const app = express();
+app.use(
+  helmet({
+    contentSecurityPolicy: false,
+    crossOriginResourcePolicy: { policy: "cross-origin" },
+  })
+);
+app.use(
+  cors({
+    origin: process.env.CLIENT_URL || true,
+  })
+);
+app.use(express.json());
+
+const razorpayInstance = new Razorpay({
+  key_id: process.env.RAZORPAY_KEY_ID,
+  key_secret: process.env.RAZORPAY_KEY_SECRET,
+});
+
+const PORT = process.env.PORT || 5000;
+
+/**
+ * Atomically decrements stock for a list of order items.
+ * Uses a single findOneAndUpdate per product with a $gte guard so the
+ * check and the decrement happen in one atomic MongoDB operation.
+ * On partial failure (one item out of stock), rolls back already-decremented
+ * items before returning an error string. Returns null on full success.
+ */
+async function decrementStockAtomically(items) {
+  const decremented = []; // track successes for rollback
+
+  for (let item of items) {
+    const updated = await Product.findOneAndUpdate(
+      { id: item.productId, quantity: { $gte: item.quantity } }, // atomic guard
+      { $inc: { quantity: -item.quantity } },
+      { new: true }
+    );
+
+    if (!updated) {
+      // Product not found OR stock insufficient — roll back previous decrements
+      for (let rolled of decremented) {
+        await Product.findOneAndUpdate(
+          { id: rolled.productId },
+          { $inc: { quantity: rolled.quantity } }
+        );
+      }
+      return `Insufficient stock for product: ${item.name}`;
+    }
+
+    decremented.push(item);
+  }
+
+  return null; // all items decremented successfully
+}
+
+app.get("/api/health", (req, res) => {
+  res.json({ ok: true });
+});
+
+app.use("/api/auth", authRoutes, apiLimiter);
+app.use("/api/admin", adminRoutes, apiLimiter);
+app.use("/api/admin", uploadRoutes, apiLimiter);
+
+app.get("/api/categories", async (req, res) => {
+  try {
+    const categories = await Category.find();
+    res.json(categories);
+  } catch (error) {
+    res.status(500).json({ message: "Server Error" });
+  }
+});
+
+app.get("/api/products", async (req, res) => {
+  try {
+    const { section, category } = req.query;
+    let filter = {};
+
+    if (category) filter.category = category;
+
+    if (section === "weekly-discounts") {
+      filter.badge = { $ne: null }; // Any product with a badge
+    }
+
+    let query = Product.find(filter);
+
+    if (section === "recently-viewed") {
+      query = query.limit(8);
+    }
+
+    const products = await query;
+    res.json(products);
+  } catch (error) {
+    res.status(500).json({ message: "Server Error" });
+  }
+});
+
+app.get("/api/products/:id", async (req, res) => {
+  try {
+    const product = await Product.findOne({ id: req.params.id });
+    if (!product) {
+      return res.status(404).json({ message: "Product not found" });
+    }
+    res.json(product);
+  } catch (error) {
+    res.status(500).json({ message: "Server Error" });
+  }
+});
+
+// Order Endpoint (COD)
+app.post("/api/orders", protect, async (req, res) => {
+  try {
+    const { items, totalAmount, shippingAddress, paymentMethod } = req.body;
+
+    if (!items || items.length === 0) {
+      return res.status(400).json({ message: "No order items" });
+    }
+
+    // Atomically reserve stock — eliminates the read-then-write race condition.
+    // If any item fails the $gte guard, already-decremented items are rolled back.
+    const stockError = await decrementStockAtomically(items);
+    if (stockError) {
+      return res.status(400).json({ message: stockError });
+    }
+
+    // Stock is safely reserved; now persist the order.
+    let createdOrder;
+    try {
+      const order = new Order({
+        user: req.user._id,
+        items,
+        totalAmount,
+        shippingAddress,
+        paymentMethod: paymentMethod || "COD",
+      });
+      createdOrder = await order.save();
+    } catch (saveError) {
+      // Order save failed — restore decremented stock so it isn't permanently lost.
+      for (let item of items) {
+        await Product.findOneAndUpdate(
+          { id: item.productId },
+          { $inc: { quantity: item.quantity } }
+        );
+      }
+      throw saveError;
+    }
+
+    res.status(201).json(createdOrder);
+  } catch (error) {
+    res.status(500).json({ message: "Failed to create order", error: error.message });
+  }
+});
+
+// Razorpay Generate Order ID
+app.post("/api/orders/razorpay", protect, async (req, res) => {
+  try {
+    const { amount } = req.body;
+    if (!amount) return res.status(400).json({ message: "Amount is required" });
+
+    const options = {
+      amount: amount * 100, // Amount in paise
+      currency: "INR",
+      receipt: `receipt_order_${Date.now()}`,
+    };
+
+    const order = await razorpayInstance.orders.create(options);
+    if (!order) return res.status(500).json({ message: "Failed to create Razorpay order" });
+
+    res.json(order);
+  } catch (error) {
+    res.status(500).json({ message: "Razorpay Error", error: error.message });
+  }
+});
+
+// Razorpay Verify Signature and Save Order
+app.post("/api/orders/verify", protect, async (req, res) => {
+  try {
+    const {
+      razorpay_order_id,
+      razorpay_payment_id,
+      razorpay_signature,
+      items,
+      totalAmount,
+      shippingAddress,
+    } = req.body;
+
+    const sign = razorpay_order_id + "|" + razorpay_payment_id;
+    const expectedSign = crypto
+      .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+      .update(sign.toString())
+      .digest("hex");
+
+    if (razorpay_signature !== expectedSign) {
+      return res.status(400).json({ message: "Invalid payment signature!" });
+    }
+
+    // Atomically reserve stock after signature is verified.
+    // If stock ran out between payment capture and this point, log it for manual refund.
+    const stockError = await decrementStockAtomically(items);
+    if (stockError) {
+      console.error(
+        `[STOCK ERROR] Razorpay payment ${razorpay_payment_id} was captured but stock check failed: ${stockError}`
+      );
+      return res.status(400).json({
+        message: stockError,
+        note: "Payment was captured. Please contact support for a refund.",
+      });
+    }
+
+    // Stock reserved — persist the verified order.
+    let createdOrder;
+    try {
+      const order = new Order({
+        user: req.user._id,
+        items,
+        totalAmount,
+        shippingAddress,
+        paymentMethod: "Razorpay",
+        paymentStatus: "Paid",
+        razorpayOrderId: razorpay_order_id,
+        razorpayPaymentId: razorpay_payment_id,
+      });
+      createdOrder = await order.save();
+    } catch (saveError) {
+      // Order save failed — restore decremented stock so it isn't permanently lost.
+      for (let item of items) {
+        await Product.findOneAndUpdate(
+          { id: item.productId },
+          { $inc: { quantity: item.quantity } }
+        );
+      }
+      throw saveError;
+    }
+
+    res.status(201).json({ message: "Payment verified successfully", order: createdOrder });
+  } catch (error) {
+    res.status(500).json({ message: "Payment verification failed", error: error.message });
+  }
+});
+
+connectMongo()
+  .then(() => {
+    app.listen(PORT, () => {
+      console.log(`API running on http://localhost:${PORT}`);
+    });
+  })
+  .catch((err) => {
+    console.error("Failed to start server:", err);
+    process.exit(1);
+  });
